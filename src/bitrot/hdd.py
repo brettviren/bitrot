@@ -664,7 +664,9 @@ class DriveTree(T.MultiTree):
                 mp = roots[(label, pid)]
                 sized = is_indexed(db, label, pid)
                 if sized:
-                    pn = T.load_ncdu(CATALOG / label / f"{pid}.ncdu.json.zst")
+                    from . import index
+                    idx = index.hdd_index(label, pid, mp)
+                    pn = T.load_catalog(idx.ncdu, idx.catalog, say=say)
                 else:
                     pn = T.scan(mp, T.Options(xdev=False, lazy=True))
                 pn.name, pn.parent = pid, ln

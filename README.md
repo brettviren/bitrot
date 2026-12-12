@@ -65,7 +65,7 @@ Unknown keys and wrongly typed values are reported as errors rather than ignored
 
 ## Browsing, viewing and finding files
 
-    bitrot index ~              # index $HOME's storage use (ncdu export + file list)
+    bitrot index ~              # index $HOME's storage use (catalog + file list)
     bitrot index                # inside ~: freshen the part of the $HOME index under .
     bitrot browse               # browse . with sizes from that index; p previews, v views, o opens
     bitrot find -i '\.pdf$'     # regex over the paths under . (from the index; ^ = ./)
@@ -75,13 +75,16 @@ Unknown keys and wrongly typed values are reported as errors rather than ignored
 
 ### Indexes
 
-An index is an ncdu export of a tree plus a flat file list, kept in `~/.cache/bitrot/index` (`index.dir`). Run
+An index is a catalog of a tree (`tree.db`: SQLite, every entry and each directory's total, about 55 bytes
+per entry) plus a flat file list for `find`, kept in `~/.cache/bitrot/index` (`index.dir`). Run
 `bitrot index` anywhere inside an indexed tree and it updates *that* index, only below the current directory;
 `--new` makes a separate index instead, and a new index absorbs any indexes below it.
 
 Freshening is quick because it only stats directories. A directory whose mtime hasn't changed still has the
 same entries, so only changed directories are listed again. On `/usr` (760k entries, 74k directories) a check
-takes about half a second, against 10 s for a full ncdu scan. The catch is that a file rewritten in place
+takes about half a second, against 10 s for a full ncdu scan. Only changed directories are read from the
+catalog and written back into it, so updating a 7-million-entry `$HOME` index takes about 13 s in under 300
+MB, most of it remaking the file list (in parallel). The catch is that a file rewritten in place
 doesn't change its directory's mtime, so its new size shows up only after `bitrot index --full` (which takes
 a path, so you can rescan just part of a tree). `bitrot index --check` counts the changed directories without
 saving anything, and `--list` shows every index with its age.
@@ -93,8 +96,12 @@ index it walks PATH. Under `/mnt/hdd/LABEL/PART` it searches that drive's catalo
 ### The browser
 
 `bitrot browse [PATH]` starts in **metadata** mode, a listing like `ls -l`. When an index holds PATH, it adds
-each directory's total size and a bar, and it freshens everything below PATH when it starts. It also re-reads
-any directory you enter whose mtime changed, so the listing is current even when the index is old. `R`
+each directory's total size and a bar. It reads the index's catalog one directory at a time, so it starts at
+once even for millions of entries (the catalog of an `hdd` drive's ncdu export is made the first time, in
+`~/.cache/bitrot/browse`; an index written by an older bitrot is converted by the next `bitrot index`).
+`--ncdu` exports the catalog for plain ncdu. It re-reads any directory you enter whose
+mtime changed, so the listing is current even when the index is old; totals of directories you haven't
+entered are as of the last `bitrot index`. `R`
 rescans the highlighted directory completely and saves the index. Without an index the browser lists the live
 filesystem, and `--scan` measures sizes now (ncdu) without saving.
 
@@ -270,7 +277,7 @@ parse (look-around, backreferences) it falls back to a slower Python scan; `HDD_
     <archive>/
       catalog/disks.json            labels <-> serials, status, notes, save history (snapshot ids)
       catalog/D007/lsblk.json       drive + partition info (and smart.txt if smartctl exists)
-      catalog/D007/p2.ncdu.json.zst ncdu export (browse)
+      catalog/D007/p2.ncdu.json.zst ncdu export (browse; read through ~/.cache/bitrot/browse/D007/p2.db)
       catalog/D007/p2.files.tsv.zst type, size, mtime, path (find; or: zstdcat … | grep)
       catalog/D007/p2.picks         paths marked in browse (save --picks)
       restic-exclude.txt
@@ -284,7 +291,7 @@ parse (look-around, backreferences) it falls back to a slower Python scan; `HDD_
     src/bitrot/backup.py             bitrot backup (and the shared restic/password handling)
     src/bitrot/keyring_password.py   the default restic password command
     src/bitrot/hdd.py                bitrot hdd
-    src/bitrot/tree.py               file trees: ncdu export read/write, scanning, quick freshening
+    src/bitrot/tree.py               file trees: catalogs, ncdu export read/write, scanning, freshening
     src/bitrot/index.py              bitrot index and bitrot find (live indexes and hdd catalogs)
     src/bitrot/viewer.py             bitrot view: type rules, renderers, ANSI to curses, kitty, the pager
     src/bitrot/opener.py             bitrot open: mailcap

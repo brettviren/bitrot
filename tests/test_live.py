@@ -104,6 +104,106 @@ def test_tree_exclude_and_lazy(tmp_path):
     assert not x.listed and {k.name for k in t.kids(x)} == {"node_modules", "keep"}
 
 
+def test_catalog_lazy_roundtrip(tmp_path):
+    d = tmp_path / "d"
+    (d / "a/b").mkdir(parents=True)
+    (d / "a/b/f").write_text("x" * 100)
+    (d / "a/n\udcff").write_bytes(b"odd name")        # undecodable bytes survive
+    (d / "e").mkdir()
+    (d / "g").write_text("y" * 10)
+    for p in (d / "a/b", d / "a", d / "e", d):
+        age(p, 60)
+    full = T.scan(d)
+    ncdu = tmp_path / "x.ncdu.json"
+    with open(ncdu, "wb") as f:
+        T.write_ncdu(full, f, str(d))
+    cache = tmp_path / "cache" / "x.db"
+    said = []
+    root = T.load_catalog(ncdu, cache, say=said.append)
+    assert said and cache.exists()
+    assert not root.listed and root.kids == [] and root.size == full.size
+    assert T.count(root) == T.count(full) and not root.listed     # counting loads nothing
+    t = T.Tree(root, base=str(d), sized=True, live=True, since=time.time())
+    a = next(k for k in t.kids(root) if k.name == "a")
+    asize = T.find_node(full, "a").size
+    assert root.listed and not a.listed and a.size == asize
+    assert T.find_node(root, "a/b/f").size == 100 and a.listed
+    assert T.find_node(root, "e").kids == []
+    buf = io.BytesIO()
+    T.write_ncdu(root, buf, str(d))                 # half loaded: the rest comes from the db
+    assert buf.getvalue().split(b"\n", 1)[1] == ncdu.read_bytes().split(b"\n", 1)[1]
+
+    said.clear()                                    # current: opened, not remade
+    assert T.load_catalog(ncdu, cache, say=said.append).size == full.size and not said
+
+    # entering a changed directory re-reads it and fixes the totals above it
+    (d / "a/b/new").write_text("z" * 1000)
+    age(d / "a/b", 5)
+    b = T.find_node(root, "a/b")
+    assert t.refresh(b, since=time.time() - 3).changed == 1
+    now = T.scan(d)
+    assert (root.size, a.size) == (now.size, T.find_node(now, "a").size) != (full.size, asize)
+
+    # a changed export makes a new catalog
+    with open(ncdu, "wb") as f:
+        T.write_ncdu(T.scan(d), f, str(d))
+    said.clear()
+    assert T.load_catalog(ncdu, cache, say=said.append).size == now.size and said
+
+
+def test_catalog_update_in_place(tmp_path):
+    d = tmp_path / "d"
+    for sub in ["a/b/c", "a/x", "e", "big"]:
+        (d / sub).mkdir(parents=True)
+    (d / "a/b/c/f").write_text("x" * 100)
+    (d / "a/x/gone").write_text("bye")
+    for i in range(30):
+        (d / "big" / f"f{i}").write_text("y" * i)
+    for p in sorted(d.rglob("*"), reverse=True) + [d]:
+        if p.is_dir():
+            age(p, 60)
+    db = tmp_path / "t.db"
+    T.write_catalog(T.scan(d), db, "live")
+    since = time.time()
+
+    (d / "a/b/c/new").write_text("z" * 1000)             # deep in a; e and big untouched
+    (d / "a/x/gone").unlink()
+    (d / "a/y/z").mkdir(parents=True)
+    (d / "a/y/z/w").write_text("w" * 50)
+    for p in (d / "a/b/c", d / "a/x", d / "a/y/z", d / "a/y", d / "a"):
+        age(p, 2)
+
+    cat = T.Catalog(db)
+    root = cat.root()
+    stats = T.Stats()
+    assert T.freshen(root, str(d), since, T.Options(), stats, check=True)
+    assert (stats.changed, root.listed) == (3, False)       # counted; nothing read in
+    stats = T.Stats()
+    assert T.freshen(root, str(d), since, T.Options(), stats)
+    assert (stats.changed, stats.added, stats.removed) == (3, 4, 1)
+    big = next(k for k in root.kids if k.name == "big")
+    assert not big.listed                                  # unchanged: never read in
+    rows = cat.rows()
+    cat.update(root)
+    assert rows < cat.rows() < rows + 30                   # only what was read in
+
+    now = T.scan(d)
+    back = T.Catalog(db).root()
+    assert back.size == now.size and T.find_node(back, "a").size == T.find_node(now, "a").size
+    assert T.count(back) == T.count(now) and T.find_node(back, "a/x/gone") is None
+    want = io.BytesIO()
+    T.write_files(now, want)
+    for workers, small in ((1, 200000), (3, 1)):             # one query, or several processes
+        out = tmp_path / f"files{workers}.zst"
+        assert T.Catalog(db).write_files(out, workers, small) == T.count(now) - 1
+        got = subprocess.run(["zstd", "-dc", str(out)], capture_output=True, check=True).stdout
+        assert sorted(got.splitlines()) == sorted(want.getvalue().splitlines())
+
+    T.compact(db, "live")
+    assert T.Catalog(db).rows() == T.count(now)
+    assert T.count(T.Catalog(db).root()) == T.count(now)
+
+
 # ---------------------------------------------------------------- index + find
 
 def test_index_freshen_and_find(world):
@@ -113,6 +213,8 @@ def test_index_freshen_and_find(world):
     idxdir = world["tmp"] / "idx"
     meta = json.loads(next(idxdir.glob("*/meta.json")).read_text())
     assert meta["root"] == str(t) and meta["entries"] >= 9
+    assert next(idxdir.glob("*/tree.db")).stat().st_size     # the catalog
+    assert not list(idxdir.glob("*/*.ncdu.json.zst"))
 
     # inside the indexed tree: no new index, the covering one is freshened
     (t / "docs/notes/later.md").write_text("later")
@@ -146,6 +248,25 @@ def test_index_freshen_and_find(world):
     assert str(t.parent) in bitrot(world, "index", "--list").stdout
     bitrot(world, "index", "--rm", str(t.parent))
     assert not list(idxdir.glob("*/meta.json"))
+
+
+def test_index_from_before_catalogs_is_converted(world):
+    t = world["t"]
+    bitrot(world, "index")
+    d = next((world["tmp"] / "idx").glob("*/"))
+    root = T.Catalog(d / "tree.db").root()
+    with open(d / "tree.ncdu.json", "wb") as f:              # what older bitrot wrote
+        T.write_ncdu(root, f, str(t))
+    subprocess.run(["zstd", "-q", "--rm", str(d / "tree.ncdu.json")], check=True)
+    (d / "tree.db").unlink()
+    assert str(t) in bitrot(world, "index", "--list").stdout    # still listed
+    (t / "docs/new.txt").write_text("new")
+    age(t / "docs")
+    r = bitrot(world, "index")
+    assert "making the browse catalog" in r.stderr and "1 entries added" in r.stdout
+    assert (d / "tree.db").exists() and not (d / "tree.ncdu.json.zst").exists()
+    assert bitrot(world, "find", "new").stdout.split() == ["docs/new.txt"]
+    assert "0 entries added" in bitrot(world, "index").stdout
 
 
 def test_find_and_browse_use_hdd_catalogs(world):
@@ -316,6 +437,18 @@ def test_browse_with_index_in_pty(world):
     assert rc == 0, screen[-2000:]
     assert b"[size" in screen and b"newfile.txt" in screen and b"preview]" in screen
     assert b"report.txt" in screen                       # docs/ entered, its listing drawn
+
+
+def test_browse_rescan_saves_index_in_pty(world):
+    t = world["t"]
+    bitrot(world, "index")
+    (t / "src/pkg/later.py").write_text("x" * 5000)
+    os.utime(t / "src/pkg", (0, 0))       # look unchanged, so only the rescan can find it
+    rc, screen = run_tty(world, ["browse", "src"], ["R", "q"])
+    assert rc == 0 and b"the index (" in screen, screen[-2000:]   # "... saved the index (0.0s)"
+    assert bitrot(world, "find", "later").stdout.split() == ["src/pkg/later.py"]
+    d = next((world["tmp"] / "idx").glob("*/"))
+    assert T.find_node(T.Catalog(d / "tree.db").root(), "src/pkg/later.py").size == 5000
 
 
 def test_browse_without_index_in_pty(world):

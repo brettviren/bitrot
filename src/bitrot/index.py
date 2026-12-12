@@ -8,18 +8,21 @@
 
     bitrot find PATTERN [PATH]   regex over the paths under PATH (default .)
 
-An index is an ncdu export of a tree plus a flat file list, kept in index.dir
+An index is a catalog of a tree (an SQLite file with every entry and each
+directory's total) plus a flat file list for `find`, kept in index.dir
 (~/.cache/bitrot/index).  `bitrot index` inside an indexed tree updates that
 tree's index (only the part under PATH) instead of making a new one; --new
 forces a separate index rooted at PATH.
 
 Freshening stats every indexed directory and lists again only those whose
-mtime changed, so new, deleted and renamed entries are found in well under a
-second for most trees.  A file rewritten in place doesn't change its
-directory's mtime; `--full` rescans to catch those.
+mtime changed, so new, deleted and renamed entries are found quickly; only
+the changed directories are read from the catalog and written back to it.
+A file rewritten in place doesn't change its directory's mtime; `--full`
+rescans to catch those.
 
 `bitrot find` and `bitrot browse` also use the drive catalogs of `bitrot hdd`
-for paths under hdd.mount_root (/mnt/hdd/D007/p2/...).
+for paths under hdd.mount_root (/mnt/hdd/D007/p2/...).  Those are ncdu
+exports; the browser reads them through a catalog made from them once.
 """
 
 import argparse
@@ -81,6 +84,9 @@ def disp(s):
 
 # ---------------------------------------------------------------- indexes
 
+LIVE = "live"       # the source key of a live index's catalog: it is the index
+
+
 class Index:
     """One storage index: a live tree's (kind "live") or a drive catalog's ("hdd")."""
 
@@ -94,6 +100,13 @@ class Index:
         self.save_hint = kw.get("save_hint")
 
     @property
+    def catalog(self):
+        """The catalog: a live index itself, or the one made from an hdd ncdu export."""
+        if self.kind == "hdd":
+            return bconfig.cache_home() / "bitrot" / "browse" / self.label / f"{self.part}.db"
+        return self.dir / "tree.db"
+
+    @property
     def title(self):
         """How the browser names the tree ("" for a live one: it shows real paths)."""
         return f"{self.label} {self.part}" if self.kind == "hdd" else ""
@@ -105,8 +118,18 @@ class Index:
         return (f"index of {self.root} ({m.get('entries', '?')} entries, "
                 f"{human(m.get('size', 0))}, checked {ago(m.get('checked_at', 0))})")
 
+    def exists(self):
+        return self.catalog.exists() if self.kind == "live" and not self.ncdu.exists() \
+            else self.ncdu.exists()
+
     def load(self, opts=None):
-        root = T.load_ncdu(self.ncdu)
+        """The index as a Tree, read from the catalog a directory at a time as needed."""
+        cat = T.open_catalog(self.catalog, LIVE) if self.kind == "live" else None
+        if cat is not None:
+            root = cat.root()
+        else:       # an hdd catalog, or a live index from before catalogs: its ncdu export
+            root = T.load_catalog(self.ncdu, self.catalog,
+                                  say=lambda m: print(f"bitrot: {m}", file=sys.stderr))
         root.name = str(self.root)
         if self.kind == "hdd":
             from . import hdd
@@ -118,23 +141,26 @@ class Index:
                       since=self.meta.get("checked_at", 0))
 
     def save(self, tree, checked_at=None, full=False):
-        """Write tree as this index (atomically), updating the metadata."""
+        """Write tree as this index, updating the metadata.  A tree read from this
+        index's catalog is written back in place (only what was read in); any
+        other is written as a new catalog."""
         self.dir.mkdir(parents=True, exist_ok=True)
-        for dest, writer in ((self.ncdu, lambda f: T.write_ncdu(tree.root, f, str(self.root))),
-                             (self.files, lambda f: T.write_files(tree.root, f))):
-            tmp = dest.with_name(dest.name + ".tmp")
-            with open(tmp, "wb") as out:
-                z = subprocess.Popen(["zstd", "-q", "-T0", "-c"], stdin=subprocess.PIPE,
-                                     stdout=out)
-                writer(z.stdin)
-                z.stdin.close()
-                if z.wait():
-                    raise OSError(f"zstd failed writing {dest}")
-            os.replace(tmp, dest)
+        ref = tree.root.ref
+        if ref is not None and ref[0].path == str(self.catalog) and self.catalog.exists():
+            cat = ref[0]
+            cat.update(tree.root)
+            cat.set_key(LIVE)
+        else:
+            T.write_catalog(tree.root, self.catalog, LIVE)
+            cat = T.Catalog(self.catalog)
+        self.ncdu.unlink(missing_ok=True)     # from before catalogs: superseded now
+        lines = cat.write_files(self.files)
+        if cat.rows() > 2 * (lines + 1) + 100000:     # mostly old rows: write it afresh
+            T.compact(self.catalog, LIVE)
         now = time.time()
         m = self.meta
-        m.update(root=str(self.root), updated_at=now, entries=T.count(tree.root) - 1,
-                 size=tree.root.size, version=1)
+        m.update(root=str(self.root), updated_at=now, entries=lines,
+                 size=tree.root.size, version=2)
         if checked_at is not None:
             m["checked_at"] = checked_at
         if full:
@@ -168,7 +194,7 @@ def live_indexes(home=None):
             except (ValueError, KeyError, OSError):
                 continue
             idx = live_index(root, home)
-            if idx.ncdu.exists():
+            if idx.exists():
                 out.append(idx)
     return out
 
@@ -245,7 +271,7 @@ def cmd_index(a):
         die(f"{a.path}: not a directory")
     if a.rm:
         idx = live_index(path, home)
-        if not idx.ncdu.exists():
+        if not idx.exists():
             die(f"no index is rooted at {path}")
         idx.remove()
         print(f"removed the index of {path}")
@@ -275,7 +301,9 @@ def cmd_index(a):
     npath = Path(tree.path(node))
     since = idx.meta.get("checked_at", 0)
     if a.check:
-        n, changed = stale_dirs(node, str(npath), since)
+        stats = T.Stats()
+        T.freshen(node, str(npath), since, opts, stats, check=True)
+        n, changed = stats.dirs, stats.changed
         print(f"{idx.describe()}\n{changed} of {n} directories under {npath} changed "
               f"since {time.strftime('%Y-%m-%d %H:%M', time.localtime(since))}")
         return
@@ -296,27 +324,6 @@ def cmd_index(a):
     idx.save(tree, checked_at=t0 if whole else None, full=a.full and whole)
     if not a.quiet:
         print(f"{msg}\n{idx.describe()}; took {time.time() - t0:.1f}s")
-
-
-def stale_dirs(node, path, since):
-    """(directories checked, directories changed since the last check)."""
-    n = changed = 0
-    stack = [(node, path)]
-    while stack:
-        d, p = stack.pop()
-        try:
-            st = os.lstat(p)
-        except OSError:
-            changed += 1
-            continue
-        n += 1
-        mt = int(st.st_mtime)
-        if mt != d.mtime or mt >= since - 1:
-            changed += 1
-        for k in d.kids or ():
-            if k.kids is not None and k.flag not in ("<", "!"):
-                stack.append((k, os.path.join(p, k.name)))
-    return n, changed
 
 
 # ---------------------------------------------------------------- searching

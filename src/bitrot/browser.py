@@ -5,10 +5,11 @@
     bitrot browse --ncdu PATH   plain ncdu on PATH's index
 
 If an index holds PATH (`bitrot index`, or an `hdd` drive catalog) the browser
-shows sizes from it: each directory's total and a bar.  Directories are
-re-read when their mtime changed, so what you see is current; R rescans the
-directory under the cursor and saves the index.  Without an index the browser
-lists the live filesystem like ls.
+shows sizes from it: each directory's total and a bar.  A directory is
+re-read as you enter it if its mtime changed, so listings are current; totals
+of directories you haven't entered are as of the index (`bitrot index`
+freshens it).  R rescans the directory under the cursor and saves the index.
+Without an index the browser lists the live filesystem like ls.
 
 Two modes: metadata (the listing, like ls -l) and preview (p), where a side
 pane shows the highlighted file the way `bitrot view` would.  v views the
@@ -575,9 +576,7 @@ def browse(tree, title, start="", picks_file=None, save_hint=None, images=None,
             if nxt is None:
                 break
             d = nxt
-        if tree.sized and tree.live:          # freshen everything below the start
-            tree.refresh(d, recurse=True)
-        b.enter(d)
+        b.enter(d)                            # each directory is freshened as it's entered
         if select:
             if select.startswith(".") and not b.hidden:
                 b.hidden = True
@@ -626,7 +625,12 @@ def main(argv=None):
         if idx is None:
             os.execvp("ncdu", ["ncdu", "-x", str(path)])
         with tempfile.NamedTemporaryFile(suffix=".json") as tmp:
-            subprocess.run(["zstd", "-q", "-d", "-f", "-c", str(idx.ncdu)], stdout=tmp, check=True)
+            if idx.ncdu.exists():
+                subprocess.run(["zstd", "-q", "-d", "-f", "-c", str(idx.ncdu)], stdout=tmp,
+                               check=True)
+            else:                             # a live index: export its catalog
+                print(f"exporting the index of {idx.root} for ncdu ...", file=sys.stderr)
+                T.write_ncdu(idx.load().root, tmp, str(idx.root))
             tmp.flush()
             subprocess.run(["ncdu", "-e", "-f", tmp.name])
         return 0
