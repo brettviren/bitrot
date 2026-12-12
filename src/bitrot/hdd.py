@@ -4,11 +4,13 @@ Typical session with one drive plugged in:
 
     bitrot hdd list                       # which drive is /dev/sdX, seen before?
     bitrot hdd index /dev/sdX             # label it, mount ro, record ncdu + file list
+    bitrot hdd index                      # index mounted volumes not indexed yet (--force: all)
     bitrot hdd browse D007 p2             # look around, preview images, space marks, w writes
     bitrot hdd browse .                   # ...same, from inside /mnt/hdd/D007/p2/...
+    bitrot hdd browse                     # every mounted drive and its partitions
     bitrot hdd save D007 p2 --picks       # copy the marked paths into the restic repo
     bitrot hdd save D007 p2 home/bob srv  # ...or name paths directly
-    bitrot hdd eject D007                 # unmount and power down
+    bitrot hdd eject D007                 # unmount and power down (no label: every mounted drive)
     bitrot hdd done D007                  # mark the drive as safe to wipe
 
 Saves go into the restic repository that `bitrot backup` uses (restic.repository
@@ -30,6 +32,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -38,6 +41,7 @@ from pathlib import Path
 
 from . import backup as bk
 from . import config as bconfig
+from . import tree as T
 from .index import PATH_START, catalog_grep, disp, rg_prefilter  # noqa: F401
 
 try:
@@ -497,8 +501,61 @@ def index_volume(label, pid, mp, node=None):
     return info
 
 
+def is_indexed(db, label, pid):
+    info = db["disks"].get(label, {}).get("parts", {}).get(pid)
+    return bool(info) and "error" not in info and \
+        (CATALOG / label / f"{pid}.ncdu.json.zst").exists()
+
+
+def mounted_volumes(db):
+    """{(label, part): mount point} for every mounted volume of a registered drive
+    (not `index-dir` directories).  Mounts under hdd.mount_root for unknown
+    labels are reported and left out."""
+    roots = {k: mp for k, mp in mounted_roots(db).items() if not is_dir_volume(db, *k)}
+    if MNT_ROOT.is_dir():
+        for ldir in sorted(MNT_ROOT.iterdir()):
+            if ldir.is_dir() and ldir.name not in db["disks"]:
+                for pdir in sorted(ldir.iterdir()):
+                    if os.path.ismount(pdir):
+                        say(f"{pdir} is mounted, but {ldir.name} is not a registered drive; "
+                            "skipped")
+    return roots
+
+
+def index_mounted(a):
+    """Index every mounted volume of a registered drive that has no index yet."""
+    db = load_db()
+    roots = mounted_volumes(db)
+    if not roots:
+        say(f"no drive volumes are mounted (under {MNT_ROOT} or automounted); nothing to index")
+        return
+    todo = sorted(k for k in roots if a.force or not is_indexed(db, *k))
+    for label, pid in sorted(set(roots) - set(todo)):
+        say(f"{label} {pid}: already indexed ({roots[(label, pid)]}); --force reindexes")
+    if not todo:
+        return
+    sudo_validate()
+    nodes = {}
+    for disk in lsblk():
+        label = label_for_key(db, disk_key(disk))
+        if label:
+            nodes.update({(label, pid): node for pid, node in volumes(disk)})
+    for label, pid in todo:
+        rec = db["disks"][label]
+        say(f"{label} {pid}: {roots[(label, pid)]}")
+        rec["parts"][pid] = index_volume(label, pid, roots[(label, pid)], nodes.get((label, pid)))
+        if rec["status"] == "new":
+            rec["status"] = "indexed"
+        save_db(db)
+    say("browse with `hdd browse LABEL PART`")
+
+
 def cmd_index(a):
     need_archive()
+    if not a.target:
+        if a.parts:
+            die("name the drive to index only some partitions: hdd index LABEL PART...")
+        return index_mounted(a)
     sudo_validate()
     db = load_db()
     label, disk = resolve(a.target, db)
@@ -593,9 +650,91 @@ def locate_path(db, path):
     return hit[:3]
 
 
+class DriveTree(T.MultiTree):
+    """The mounted drives as one tree: LABEL/PART/... with each partition's
+    catalog index (or a live listing if it has none), and its picks file."""
+
+    def __init__(self, db, roots):
+        root = T.Node("", 0, 0, None, [], mode=stat.S_IFDIR | 0o555)
+        vols = []
+        for label in sorted({label for label, _ in roots}):
+            ln = T.Node(label, 0, 0, root, [], mode=stat.S_IFDIR | 0o555)
+            root.kids.append(ln)
+            for pid in sorted(p for lab, p in roots if lab == label):
+                mp = roots[(label, pid)]
+                sized = is_indexed(db, label, pid)
+                if sized:
+                    pn = T.load_ncdu(CATALOG / label / f"{pid}.ncdu.json.zst")
+                else:
+                    pn = T.scan(mp, T.Options(xdev=False, lazy=True))
+                pn.name, pn.parent = pid, ln
+                ln.kids.append(pn)
+                ln.size += pn.size
+                ln.mtime = max(ln.mtime, pn.mtime)
+                vols.append(T.Volume(pn, str(mp), sized, label=label, part=pid,
+                                     picks=picks_path(label, pid)))
+            root.size += ln.size
+        super().__init__(root, vols)
+
+    def unmarkable(self, node):
+        v, rel = self.volume(node)
+        if v is None or not rel:
+            return "mark files inside a partition (`hdd save LABEL PART` saves a whole one)"
+        return None
+
+    def load_marks(self):
+        marks = {}
+        for v in self.volumes.values():
+            if v.picks.exists():
+                for line in v.picks.read_text(errors="surrogateescape").splitlines():
+                    p = line.strip().strip("/")
+                    if p and not line.startswith("#"):
+                        node = T.find_node(v.node, p)
+                        marks[f"{v.label}/{v.part}/{p}"] = node.size if node else 0
+        return marks
+
+    def save_marks(self, marks):
+        hints = []
+        for v in self.volumes.values():
+            prefix = f"{v.label}/{v.part}/"
+            mine = sorted(m[len(prefix):] for m in marks if m.startswith(prefix))
+            if not mine and not v.picks.exists():
+                continue
+            v.picks.parent.mkdir(parents=True, exist_ok=True)
+            with open(v.picks, "w", errors="surrogateescape") as f:
+                f.write(f"# written by bitrot browse {now()}\n")
+                f.writelines(m + "\n" for m in mine)
+            if mine:
+                hints.append(f"hdd save {v.label} {v.part} --picks")
+        return (f"wrote {len(marks)} marks; save with: " + "; ".join(hints)) if hints \
+            else "cleared the picks files"
+
+
+def browse_mounted(a):
+    """`hdd browse` with no drive: every mounted volume of a registered drive."""
+    if a.ncdu or a.root or a.part:
+        die("--ncdu, --root and a partition need a drive: hdd browse LABEL [PART]")
+    db = load_db()
+    roots = mounted_volumes(db)
+    if not roots:
+        say(f"no drive volumes are mounted (under {MNT_ROOT} or automounted); "
+            "`hdd browse LABEL` browses a drive's saved index")
+        return
+    for label, pid in sorted(roots):
+        if not is_indexed(db, label, pid):
+            say(f"note: {label} {pid} is not indexed, so it has no sizes (`hdd index`)")
+    from . import browser
+    tree = DriveTree(db, roots)
+    labels = sorted({label for label, _ in roots})
+    browser.browse(tree, "mounted drives", labels[0] if len(labels) == 1 else "",
+                   images=False if a.no_images else None)
+
+
 def cmd_browse(a):
     need_archive()
     start = ""
+    if not a.label:
+        return browse_mounted(a)
     if is_path_arg(a.label):
         label, ppid, start = locate_path(load_db(), a.label)
         if ppid and a.part and a.part != ppid:
@@ -838,13 +977,48 @@ def cmd_umount(a):
     umount_label(label)
 
 
-def cmd_eject(a):
-    label, disk = resolve(a.target)
-    sudo_validate()
+def mounted_labels():
+    """Labels with at least one partition mounted under hdd.mount_root."""
+    if not MNT_ROOT.is_dir():
+        return []
+    return [ldir.name for ldir in sorted(MNT_ROOT.iterdir())
+            if ldir.is_dir() and any(p.is_dir() and os.path.ismount(p) for p in ldir.iterdir())]
+
+
+def eject(label, disk):
     umount_label(label)
+    if disk is None:
+        say(f"{label}: unmounted (not attached, or not a known drive: not powering off)")
+        return
     if system_mounts(disk):
         die(f"{disk['path']} still has mounts; not powering off")
     run(SUDO + ["udisksctl", "power-off", "-b", disk["path"]], check=False)
+
+
+def cmd_eject(a):
+    if a.target:
+        label, disk = resolve(a.target)
+        sudo_validate()
+        eject(label, disk)
+        return
+    labels = mounted_labels()
+    if not labels:
+        say(f"no drives are mounted under {MNT_ROOT}; nothing to eject")
+        return
+    db = load_db()
+    attached = {disk_key(d): d for d in lsblk()}
+    sudo_validate()
+    failed = []
+    for label in labels:
+        rec = db["disks"].get(label)
+        disk = attached.get(rec["key"]) if rec else None
+        say(f"{label}:")
+        try:
+            eject(label, disk)
+        except (subprocess.CalledProcessError, SystemExit):
+            failed.append(label)
+    if failed:
+        die(f"could not eject {', '.join(failed)}")
 
 
 def cmd_status(a):
@@ -916,12 +1090,16 @@ def main(argv=None):
     p.add_argument("--force", action="store_true")
     p.set_defaults(fn=cmd_register)
 
-    p = sub.add_parser("index", help="register, mount ro and index every partition")
-    p.add_argument("target", help="/dev/sdX or label")
+    p = sub.add_parser("index", help="register, mount ro and index every partition "
+                       "(no drive: index the mounted volumes not indexed yet)")
+    p.add_argument("target", nargs="?",
+                   help="/dev/sdX or label (default: every mounted volume of a known drive)")
     p.add_argument("parts", nargs="*", help="only these partitions (p1 p2 ...)")
     p.add_argument("--label", help="label to use when registering (default: next D###)")
     p.add_argument("--note", help="note to attach when registering")
-    p.add_argument("--force", action="store_true", help="skip system-disk check")
+    p.add_argument("--force", action="store_true",
+                   help="without a drive: reindex volumes already indexed; "
+                   "with one: skip the system-disk check")
     p.set_defaults(fn=cmd_index)
 
     p = sub.add_parser("index-dir", help="index a directory (disk image, odd mount) under a label")
@@ -939,12 +1117,16 @@ def main(argv=None):
     p.add_argument("target")
     p.set_defaults(fn=cmd_umount)
 
-    p = sub.add_parser("eject", help="unmount and power off a drive")
-    p.add_argument("target")
+    p = sub.add_parser("eject", help="unmount and power off a drive (no drive: every "
+                       "drive mounted under hdd.mount_root)")
+    p.add_argument("target", nargs="?")
     p.set_defaults(fn=cmd_eject)
 
-    p = sub.add_parser("browse", help="open the saved ncdu index (drive not needed)")
-    p.add_argument("label", help="drive label, or a directory under its mount (e.g. .)")
+    p = sub.add_parser("browse", help="open the saved ncdu index (drive not needed; "
+                       "no drive: every mounted one)")
+    p.add_argument("label", nargs="?",
+                   help="drive label, or a directory under its mount (e.g. .); "
+                   "default: all mounted drives")
     p.add_argument("part", nargs="?")
     p.add_argument("--ncdu", action="store_true", help="use plain ncdu instead")
     p.add_argument("--root", help="read files (images) from here instead of the drive mount")

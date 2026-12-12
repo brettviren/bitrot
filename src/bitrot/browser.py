@@ -177,7 +177,13 @@ class Browser:
             n = n.parent
         return False
 
+    def can_save(self):
+        return bool(self.picks_file) or hasattr(self.tree, "save_marks")
+
     def load_picks(self):
+        if hasattr(self.tree, "load_marks"):
+            self.marks = self.tree.load_marks()
+            return
         if not (self.picks_file and os.path.exists(self.picks_file)):
             return
         with open(self.picks_file, errors="surrogateescape") as f:
@@ -189,6 +195,10 @@ class Browser:
 
     def toggle_mark(self, n):
         p = n.relpath()
+        why = getattr(self.tree, "unmarkable", lambda n: None)(n)
+        if why:
+            self.msg = f" {why}"
+            return
         if p in self.marks:
             del self.marks[p]
         elif self.is_marked(n):
@@ -201,6 +211,10 @@ class Browser:
         self.dirty = True
 
     def write_picks(self):
+        if hasattr(self.tree, "save_marks"):
+            self.msg = " " + self.tree.save_marks(self.marks)
+            self.dirty = False
+            return
         if not self.picks_file:
             self.msg = " no picks file (start with --picks FILE)"
             return
@@ -230,7 +244,7 @@ class Browser:
             self.kitty.reset()
 
     def size_col(self, n):
-        if n.kids is not None and not self.tree.sized:
+        if n.kids is not None and not self.tree.is_sized(n):
             return "-"
         return human(n.size)
 
@@ -238,7 +252,8 @@ class Browser:
         mark = "*" if self.is_marked(n) else " "
         name = disp(n.name) + ("/" if n.is_dir else "") + (f" {n.flag}" if n.flag else "")
         size = f"{self.size_col(n):>7}"
-        bar = f" [{'#' * round(10 * n.size / biggest):<10}]" if self.tree.sized else ""
+        bar = (f" [{'#' * round(10 * n.size / biggest):<10}]" if self.tree.is_sized(n)
+               else " " * 13 if self.tree.sized else "")
         if self.preview:
             return f"{mark}{size}{bar if width > 50 else ''} {name}"
         mode = stat.filemode(n.mode) if n.mode else "?" * 10
@@ -354,9 +369,9 @@ class Browser:
 
     def view(self, n):
         files = [k for k in self.kids(self.cwd) if not k.is_dir]
-        if n not in files or self.tree.base is None:
+        if n not in files or self.path(n) is None:
             self.msg = " files aren't readable here (is the drive mounted?)" \
-                if self.tree.base is None else ""
+                if n in files else ""
             return
         self.kreset()
         marker = (lambda i: self.is_marked(files[i]), lambda i: self.toggle_mark(files[i]))
@@ -486,7 +501,7 @@ class Browser:
             elif n:
                 self.view(n)
         elif k in (ord("o"), ord("O")):
-            if n and self.tree.base:
+            if n and self.path(n):
                 self.msg = " " + (self.open(self.path(n), "gui" if k == ord("O") else "terminal")
                                   or "")
         elif k == ord("p"):
@@ -525,7 +540,7 @@ class Browser:
             self.kreset()
             self.r.clear()
         elif k == ord("q"):
-            if self.dirty and self.picks_file:
+            if self.dirty and self.can_save():
                 self.msg = " unsaved marks: w to write them, Q to quit anyway"
             else:
                 return False

@@ -181,3 +181,99 @@ def test_find_dir():
     assert browser.find_dir(root, "home") is home
     assert browser.find_dir(root, "home/f") is home        # files and misses stop the walk
     assert browser.find_dir(root, "home/gone/x") is home
+
+
+def test_eject_without_target(world, monkeypatch):
+    r = bitrot(world, "eject")                     # nothing mounted: not an error
+    assert r.returncode == 0 and "nothing to eject" in r.stdout
+    mnt = world["tmp"] / "mnt"
+    for d in ["D001/p1", "D001/p2", "D002/p1", "D003"]:
+        (mnt / d).mkdir(parents=True)
+    monkeypatch.setattr(hdd, "MNT_ROOT", mnt)
+    monkeypatch.setattr(hdd.os.path, "ismount", lambda p: str(p).endswith(("D001/p2", "D002/p1")))
+    assert hdd.mounted_labels() == ["D001", "D002"]
+
+
+def test_index_mounted_volumes(tmp_path, monkeypatch, capsys):
+    cat, mnt = tmp_path / "catalog", tmp_path / "mnt"
+    (cat / "D001").mkdir(parents=True)
+    (cat / "D001/p1.ncdu.json.zst").write_bytes(b"")
+    (mnt / "X9/p1").mkdir(parents=True)
+    db = {"disks": {"D001": {"key": "k1", "status": "new",
+                             "parts": {"p1": {"files": 1}, "p3": {"error": "mount failed"}}}}}
+    (cat / "disks.json").write_text("{}")
+    monkeypatch.setattr(hdd, "CATALOG", cat)
+    monkeypatch.setattr(hdd, "DB", cat / "disks.json")
+    monkeypatch.setattr(hdd, "MNT_ROOT", mnt)
+    monkeypatch.setattr(hdd, "load_db", lambda: db)
+    monkeypatch.setattr(hdd, "save_db", lambda d: None)
+    monkeypatch.setattr(hdd, "sudo_validate", lambda: None)
+    monkeypatch.setattr(hdd, "lsblk", lambda: [])
+    monkeypatch.setattr(hdd.os.path, "ismount", lambda p: str(p).endswith("X9/p1"))
+    done = []
+    monkeypatch.setattr(hdd, "index_volume",
+                        lambda label, pid, mp, node: done.append((label, pid)) or {"files": 2})
+    a = hdd.argparse.Namespace(target=None, parts=[], force=False)
+
+    monkeypatch.setattr(hdd, "mounted_roots", lambda db: {})
+    hdd.cmd_index(a)
+    out = capsys.readouterr().out
+    assert "nothing to index" in out and "X9 is not a registered drive" in out
+
+    roots = {("D001", p): mnt / "D001" / p for p in ("p1", "p2", "p3")}
+    monkeypatch.setattr(hdd, "mounted_roots", lambda db: roots)
+    hdd.cmd_index(a)
+    assert done == [("D001", "p2"), ("D001", "p3")]      # p1 has an index; p3 had failed
+    assert "D001 p1: already indexed" in capsys.readouterr().out
+    assert db["disks"]["D001"]["status"] == "indexed"
+    done.clear()
+    hdd.cmd_index(hdd.argparse.Namespace(target=None, parts=[], force=True))
+    assert done == [("D001", "p1"), ("D001", "p2"), ("D001", "p3")]
+
+
+def test_browse_mounted_drives(tmp_path, monkeypatch, capsys):
+    import io
+    from bitrot import browser, tree as T
+    cat, mnt = tmp_path / "catalog", tmp_path / "mnt"
+    for d in ["D001/p1/home/u", "D001/p2/etc", "D002/p1/srv"]:
+        (mnt / d).mkdir(parents=True)
+    (mnt / "D001/p1/home/u/a.txt").write_text("a" * 100)
+    (mnt / "D001/p2/etc/hosts").write_text("h")
+    (cat / "D001").mkdir(parents=True)
+    (cat / "disks.json").write_text("{}")
+    buf = io.BytesIO()                         # D001 p1 is indexed, the others aren't
+    T.write_ncdu(T.scan(mnt / "D001/p1"), buf, str(mnt / "D001/p1"))
+    zst = subprocess.run(["zstd", "-q", "-c"], input=buf.getvalue(), capture_output=True)
+    (cat / "D001/p1.ncdu.json.zst").write_bytes(zst.stdout)
+    db = {"disks": {"D001": {"key": "k1", "parts": {"p1": {"files": 1}}},
+                    "D002": {"key": "k2", "parts": {}}}}
+    for name, val in [("CATALOG", cat), ("DB", cat / "disks.json"), ("MNT_ROOT", mnt)]:
+        monkeypatch.setattr(hdd, name, val)
+    monkeypatch.setattr(hdd, "load_db", lambda: db)
+    roots = {("D001", "p1"): mnt / "D001/p1", ("D001", "p2"): mnt / "D001/p2"}
+    monkeypatch.setattr(hdd, "mounted_roots", lambda db: roots)
+    seen = []
+    monkeypatch.setattr(browser, "browse", lambda tree, title, start, **kw: seen.append((tree, start)))
+    a = hdd.argparse.Namespace(label=None, part=None, ncdu=False, root=None, no_images=True)
+
+    hdd.cmd_browse(a)                          # one drive: start on its partitions
+    t, start = seen[-1]
+    assert start == "D001" and "D001 p2 is not indexed" in capsys.readouterr().out
+    u = T.find_node(t.root, "D001/p1/home/u")
+    assert t.path(u) == str(mnt / "D001/p1/home/u") and t.path(t.root) is None
+    assert t.is_sized(u) and t.root.size >= 100
+    p2 = T.find_node(t.root, "D001/p2")
+    assert not t.is_sized(p2) and [k.name for k in t.kids(p2)] == ["etc"]   # live listing
+    assert t.unmarkable(p2) and not t.unmarkable(u)
+    assert not t.is_sized(T.find_node(t.root, "D001"))     # p2 has no sizes
+    assert "hdd save D001 p1 --picks" in t.save_marks({"D001/p1/home/u": 100})
+    assert (cat / "D001/p1.picks").read_text().splitlines()[1:] == ["home/u"]
+    assert t.load_marks() == {"D001/p1/home/u": u.size}
+
+    roots[("D002", "p1")] = mnt / "D002/p1"    # two drives: start on the drive list
+    hdd.cmd_browse(a)
+    assert seen[-1][1] == "" and [k.name for k in seen[-1][0].root.kids] == ["D001", "D002"]
+
+    roots.clear()
+    hdd.cmd_browse(a)
+    assert "no drive volumes are mounted" in capsys.readouterr().out

@@ -201,12 +201,15 @@ the paths you choose into the restic repository as one snapshot. The snapshot's 
     bitrot hdd init                         # once: create the catalog, check the restic repo
     bitrot hdd list                         # find /dev/sdX; shows the label if the drive was seen before
     bitrot hdd index /dev/sdX               # register + mount ro + index every partition; prints the label
+    bitrot hdd index                        # index every mounted volume not indexed yet (--force: reindex)
     bitrot hdd browse D007 p2               # browse the saved index, preview images, mark with space
+    bitrot hdd browse                       # every mounted drive (one drive: its partitions)
     bitrot hdd save D007 p2 --picks         # save what you marked
     bitrot hdd save D007 p2 home/bob etc -n # dry run: list what would be saved
     bitrot hdd save D007 p2 home/bob etc    # save these (paths relative to the partition root)
     bitrot hdd save D007 p3                 # no paths = the whole partition (minus excludes)
     bitrot hdd eject D007                   # unmount + power off
+    bitrot hdd eject                        # ...every drive mounted under /mnt/hdd
     bitrot hdd done D007                    # mark it safe to wipe
 
 ### Getting files back
@@ -227,6 +230,11 @@ mount) opens the browser described above on the saved index, with sizes and bars
 attached: previews, `v` and `o` need the partition mounted (`bitrot hdd mount D007`), but the tree and sizes
 don't. `S` runs `sudo -v` for files only root can read. `space` marks files or directories, and `w` writes the
 marks to `catalog/LABEL/PART.picks` for `save --picks`; `--ncdu` gives you plain ncdu instead.
+
+With no drive named, `bitrot hdd browse` shows every mounted drive as one tree, one directory per drive and per
+partition. It opens on the partition list when one drive is mounted, and on the list of drives when there are
+several. Indexed partitions come with sizes; ones without an index are listed live. Marks go to each
+partition's own picks file.
 
 Image previews use the kitty graphics protocol: kitty, ghostty and WezTerm, but not inside tmux or screen. In
 the full-screen view, `←`/`→` flip through the directory's images, decoding the next one in the background,

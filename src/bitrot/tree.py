@@ -430,11 +430,15 @@ class Tree:
         rel = node.relpath()
         return os.path.join(self.base, rel) if rel else str(self.base)
 
+    def is_sized(self, node):
+        """Whether node's size is the total of everything under it."""
+        return self.sized
+
     def kids(self, node):
         if node.kids is None:
             return []
-        if not node.listed and self.base is not None:
-            p = self.path(node)
+        p = None if node.listed else self.path(node)
+        if p is not None:
             fill(node, p, os.lstat(p).st_dev if self.opts.xdev else None,
                  Options(self.opts.xdev, self.opts.exclude, lazy=True))
             self.checked[id(node)] = time.time()
@@ -473,6 +477,55 @@ class Tree:
             return os.lstat(self.base).st_dev if self.opts.xdev else None
         except OSError:
             return None
+
+
+class Volume:
+    """One tree inside a MultiTree: its top node and where its files are."""
+
+    def __init__(self, node, base=None, sized=True, **info):
+        self.node, self.base, self.sized = node, base, sized
+        self.__dict__.update(info)
+
+
+class MultiTree(Tree):
+    """Several trees (volumes) under synthetic directories, e.g. drives and their
+    partitions.  Each volume has its own base, and may be sized or listed lazily."""
+
+    def __init__(self, root, volumes):
+        super().__init__(root, base=None, sized=True, live=False,
+                         opts=Options(xdev=False, lazy=True))
+        self.volumes = {id(v.node): v for v in volumes}
+
+    def volume(self, node):
+        """(Volume holding node, node's path inside it), or (None, None) above them."""
+        rel, n = [], node
+        while n is not None:
+            v = self.volumes.get(id(n))
+            if v is not None:
+                return v, "/".join(reversed(rel))
+            rel.append(n.name)
+            n = n.parent
+        return None, None
+
+    def path(self, node):
+        v, rel = self.volume(node)
+        if v is None or v.base is None:
+            return None
+        return os.path.join(v.base, rel) if rel else str(v.base)
+
+    def is_sized(self, node):
+        v, _ = self.volume(node)
+        if v is not None:
+            return v.sized
+        return all(u.sized for u in self.volumes.values() if self._under(u.node, node))
+
+    @staticmethod
+    def _under(n, top):
+        while n is not None:
+            if n is top:
+                return True
+            n = n.parent
+        return False
 
 
 def lazy_tree(path="/"):
