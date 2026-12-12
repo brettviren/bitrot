@@ -181,3 +181,7 @@ parse (look-around, backreferences) it falls back to a slower Python scan; `HDD_
     scripts/backup                   wrapper for timers that run a `backup` script
     tests/legacy/backup.sh           the bash script `bitrot backup` was ported from; the parity tests
                                      check that both produce the same events
+
+## License
+
+GNU Affero General Public License v3.0 or later; see [LICENSE](LICENSE).
