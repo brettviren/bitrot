@@ -3,9 +3,15 @@
 import sys
 
 TOOLS = {
-    "backup": ("bitrot.backup", "restic backups of this host (local repo, push to remote)"),
-    "hdd": ("bitrot.hdd", "catalog old hard drives and salvage files from them"),
-    "config": ("bitrot.config", "show this host's settings (--example: a commented config file)"),
+    "browse": ("bitrot.browser:main", "browse a directory tree (sizes from its index), preview files"),
+    "view": ("bitrot.viewer:main", "show a file in the terminal by its type (a pager)"),
+    "open": ("bitrot.opener:main", "open a file with its program (mailcap)"),
+    "index": ("bitrot.index:main_index", "make or freshen the storage index of a tree"),
+    "find": ("bitrot.index:main_find", "regex search for paths under a directory"),
+    "backup": ("bitrot.backup:main", "restic backups of this host (local repo, push to remote)"),
+    "hdd": ("bitrot.hdd:main", "catalog old hard drives and salvage files from them"),
+    "config": ("bitrot.config:main",
+               "show this host's settings (--example: a commented config file)"),
 }
 
 
@@ -31,8 +37,8 @@ def main(argv=None):
         usage(sys.stderr)
         return 2
     import importlib
-    mod = importlib.import_module(TOOLS[argv[0]][0])
-    return mod.main(argv[1:])
+    modname, func = TOOLS[argv[0]][0].split(":")
+    return getattr(importlib.import_module(modname), func)(argv[1:])
 
 
 def run():

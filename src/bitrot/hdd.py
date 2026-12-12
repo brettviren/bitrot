@@ -5,6 +5,7 @@ Typical session with one drive plugged in:
     bitrot hdd list                       # which drive is /dev/sdX, seen before?
     bitrot hdd index /dev/sdX             # label it, mount ro, record ncdu + file list
     bitrot hdd browse D007 p2             # look around, preview images, space marks, w writes
+    bitrot hdd browse .                   # ...same, from inside /mnt/hdd/D007/p2/...
     bitrot hdd save D007 p2 --picks       # copy the marked paths into the restic repo
     bitrot hdd save D007 p2 home/bob srv  # ...or name paths directly
     bitrot hdd eject D007                 # unmount and power down
@@ -37,6 +38,7 @@ from pathlib import Path
 
 from . import backup as bk
 from . import config as bconfig
+from .index import PATH_START, catalog_grep, disp, rg_prefilter  # noqa: F401
 
 try:
     _HDD = bconfig.load()["hdd"]
@@ -550,9 +552,57 @@ def catalog_parts(label):
     return sorted(strip_suffix(p.name, ".ncdu.json.zst") for p in ddir.glob("*.ncdu.json.zst"))
 
 
+def is_path_arg(arg):
+    return arg in (".", "..") or os.sep in arg
+
+
+def catalog_for_path(db, path, roots=None):
+    """(label, part or None, subdir, volume root) when path is in an indexed
+    volume: under hdd.mount_root, or under one of roots ({(label, part): Path};
+    default: the directories indexed with `hdd index-dir`).  Else None."""
+    p = Path(path).resolve()
+    base = MNT_ROOT.resolve()
+    if p.is_relative_to(base) and p != base:
+        rel = p.relative_to(base).parts
+        if rel[0] in db["disks"]:
+            pid = rel[1] if len(rel) > 1 else None
+            return rel[0], pid, "/".join(rel[2:]), base / rel[0] / pid if pid else None
+    if roots is None:
+        roots = {(label, pid): Path(info["mountpoint"])
+                 for label, rec in db["disks"].items()
+                 for pid, info in rec.get("parts", {}).items()
+                 if info.get("mountpoint") and is_dir_volume(db, label, pid)}
+    best = None
+    for (label, pid), root in roots.items():
+        r = root.resolve()
+        if p.is_relative_to(r) and (best is None or len(r.parts) > len(best[2].parts)):
+            best = (label, pid, r)
+    if best:
+        return best[0], best[1], "/".join(p.relative_to(best[2]).parts), best[2]
+    return None
+
+
+def locate_path(db, path):
+    """(label, part or None, subdir) for a directory under a drive's mounts."""
+    if not Path(path).is_dir():
+        die(f"{path}: not a directory")
+    hit = catalog_for_path(db, path, mounted_roots(db))
+    if not hit:
+        die(f"{path} is not inside a known drive's mount (under {MNT_ROOT} or recorded "
+            "by `hdd index`); give a LABEL")
+    return hit[:3]
+
+
 def cmd_browse(a):
     need_archive()
-    label, _ = resolve(a.label, need_attached=False)
+    start = ""
+    if is_path_arg(a.label):
+        label, ppid, start = locate_path(load_db(), a.label)
+        if ppid and a.part and a.part != ppid:
+            die(f"{a.label} is in {label} {ppid}, not {a.part}")
+        a.part = a.part or ppid
+    else:
+        label, _ = resolve(a.label, need_attached=False)
     parts = catalog_parts(label)
     if not parts:
         die(f"{label} has no index; run `hdd index`")
@@ -571,16 +621,17 @@ def cmd_browse(a):
             tmp.flush()
             run(["ncdu", "-e", "-f", tmp.name], check=False)
         return
-    from . import hddview
-    files = a.root or files_root(label, pid)
-    if not files:
-        say(f"note: {label} {pid} is not mounted, so images can't be shown "
+    from . import browser, index
+    idx = index.hdd_index(label, pid, canonical_root(load_db(), label, pid))
+    tree = idx.load()
+    if a.root:
+        tree.base = str(Path(a.root).resolve())
+    if not tree.base:
+        say(f"note: {label} {pid} is not mounted, so files can't be shown "
             f"(`hdd mount {label}` first)")
-    root = hddview.load_index(src)
-    hddview.browse(root, files, title=f"{label} {pid}",
-                   picks_file=str(picks_path(label, pid)),
-                   save_hint=f"hdd save {label} {pid} --picks",
-                   images=False if a.no_images else None)
+    browser.browse(tree, idx.title, start, picks_file=picks_path(label, pid),
+                   save_hint=idx.save_hint, images=False if a.no_images else None,
+                   index=idx)
 
 
 def picks_path(label, pid):
@@ -633,78 +684,11 @@ def files_root(label, pid):
 
 
 def cmd_view(a):
-    """Browse a live directory (e.g. a `bitrot hdd restic mount`) with image previews."""
-    from . import hddview
-    root = hddview.scan_dir(a.dir, sudo=a.sudo)
-    hddview.browse(root, a.dir, title=a.dir, picks_file=a.picks,
-                   images=False if a.no_images else None)
-
-
-PATH_START = r"(?:^[^\t]*\t[^\t]*\t[^\t]*\t)"   # start of the path field in a catalog line
-
-
-def rg_prefilter(pattern):
-    """A ripgrep regex matching every catalog line whose *path* field matches
-    `pattern` (it may match more; callers re-check the path in Python).
-    Each ^ or \\A anchor (outside character classes) is rewritten to mean the
-    start of the path field.  Returns None if the pattern can't be scanned."""
-    out, i, n = [], 0, len(pattern)
-    while i < n:
-        c = pattern[i]
-        if c == "\\":
-            if pattern[i + 1:i + 2] == "A":
-                out.append(PATH_START)
-            else:
-                out.append(pattern[i:i + 2])
-            i += 2
-        elif c == "[":                       # copy a character class verbatim
-            j = i + 1
-            if pattern[j:j + 1] == "^":
-                j += 1
-            if pattern[j:j + 1] == "]":
-                j += 1
-            while j < n and pattern[j] != "]":
-                j += 2 if pattern[j] == "\\" else 1
-            if j >= n:
-                return None
-            out.append(pattern[i:j + 1])
-            i = j + 1
-        elif c == "^":
-            out.append(PATH_START)
-            i += 1
-        else:
-            out.append(c)
-            i += 1
-    return "".join(out)
-
-
-def catalog_grep(files, pattern, ignore_case):
-    """Yield (file, decoded line) for candidate lines; uses ripgrep when it can."""
-    rg = None if os.environ.get("HDD_NO_RG") else shutil.which("rg")
-    pre = rg_prefilter(pattern) if rg else None
-    case = ["-i"] if ignore_case else []
-    if pre is not None:   # rg exits 2 on a regex it can't parse (e.g. look-around)
-        ok = run([rg, "--no-config", *case, "-e", pre, os.devnull], check=False,
-                 capture_output=True).returncode != 2
-        if not ok:
-            pre = None
-    if pre is not None:
-        bypath = {str(f): f for f in files}
-        p = subprocess.Popen([rg, "--no-config", "-z", "-a", "--sort", "path", "--null",
-                              "--with-filename", "--no-line-number", *case, "-e", pre,
-                              *bypath], stdout=subprocess.PIPE)
-        for raw in p.stdout:
-            fname, _, line = raw.partition(b"\0")
-            yield bypath[os.fsdecode(fname)], line.decode("utf-8", "surrogateescape")
-        if p.wait() == 2:
-            print("hdd: ripgrep reported errors (see above)", file=sys.stderr)
-        return
-    for f in files:       # fallback: decompress and scan everything in Python
-        p = subprocess.Popen(["zstd", "-q", "-d", "-c", str(f)], stdout=subprocess.PIPE,
-                             text=True, errors="surrogateescape")
-        for line in p.stdout:
-            yield f, line
-        p.wait()
+    """Browse a live directory (e.g. a `bitrot hdd restic mount`) with sizes and previews."""
+    from . import browser
+    args = [a.dir, "--scan"] + (["--sudo"] if a.sudo else []) + \
+        (["--picks", a.picks] if a.picks else []) + (["--no-images"] if a.no_images else [])
+    browser.main(args)
 
 
 def cmd_find(a):
@@ -739,7 +723,7 @@ def cmd_find(a):
                 if base:
                     sys.stdout.buffer.write(os.fsencode(f"{base}/{path}{end}"))
                 else:
-                    say(f"{label} {pid:5} {t} {human(size):>7} {mtime}  {hddview_disp(path)}")
+                    say(f"{label} {pid:5} {t} {human(size):>7} {mtime}  {disp(path)}")
     except BrokenPipeError:            # e.g. piped into head
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
     finally:
@@ -747,10 +731,6 @@ def cmd_find(a):
             sys.stdout.flush()
         except BrokenPipeError:
             pass
-
-
-def hddview_disp(s):
-    return s.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
 
 
 def read_paths(a):
@@ -964,7 +944,7 @@ def main(argv=None):
     p.set_defaults(fn=cmd_eject)
 
     p = sub.add_parser("browse", help="open the saved ncdu index (drive not needed)")
-    p.add_argument("label")
+    p.add_argument("label", help="drive label, or a directory under its mount (e.g. .)")
     p.add_argument("part", nargs="?")
     p.add_argument("--ncdu", action="store_true", help="use plain ncdu instead")
     p.add_argument("--root", help="read files (images) from here instead of the drive mount")

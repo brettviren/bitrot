@@ -148,3 +148,36 @@ def test_archive_from_config(world):
     r = subprocess.run([sys.executable, "-m", "bitrot", "hdd", "init"], capture_output=True,
                        text=True, env=env)
     assert (world["tmp"] / "other/.local/share/bitrot/hdd/catalog/disks.json").exists()
+
+
+def test_browse_path_resolves_label_and_part(tmp_path, monkeypatch):
+    mnt = tmp_path / "mnt"
+    (mnt / "D007/p8/home/.config").mkdir(parents=True)
+    (mnt / "junk").mkdir()
+    loose = tmp_path / "image"                  # an `hdd index-dir` volume
+    (loose / "srv").mkdir(parents=True)
+    monkeypatch.setattr(hdd, "MNT_ROOT", mnt)
+    monkeypatch.setattr(hdd, "mounted_roots", lambda db: {("D009", "p1"): loose})
+    db = {"disks": {"D007": {}, "D009": {}}}
+    assert hdd.locate_path(db, mnt / "D007") == ("D007", None, "")
+    assert hdd.locate_path(db, mnt / "D007/p8") == ("D007", "p8", "")
+    assert hdd.locate_path(db, mnt / "D007/p8/home/.config") == ("D007", "p8", "home/.config")
+    assert hdd.locate_path(db, loose) == ("D009", "p1", "")
+    assert hdd.locate_path(db, loose / "srv") == ("D009", "p1", "srv")
+    monkeypatch.chdir(mnt / "D007/p8/home")
+    assert hdd.locate_path(db, ".") == ("D007", "p8", "home")
+    assert hdd.is_path_arg(".") and hdd.is_path_arg("./p8") and not hdd.is_path_arg("D007")
+    with pytest.raises(SystemExit):
+        hdd.locate_path(db, mnt / "junk")
+
+
+def test_find_dir():
+    from bitrot import browser, tree
+    root = tree.Node("", 0, 0, None, [])
+    home = tree.Node("home", 0, 0, root, [])
+    root.kids.append(home)
+    home.kids.append(tree.Node("f", 0, 0, home, None))
+    assert browser.find_dir(root, "") is root
+    assert browser.find_dir(root, "home") is home
+    assert browser.find_dir(root, "home/f") is home        # files and misses stop the walk
+    assert browser.find_dir(root, "home/gone/x") is home

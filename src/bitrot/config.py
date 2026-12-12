@@ -85,6 +85,24 @@ def defaults():
             "archive": str(data_home() / "bitrot" / "hdd"),
             "mount_root": "/mnt/hdd",
         },
+        "index": {
+            "dir": str(cache_home() / "bitrot" / "index"),
+            "exclude": [],
+            "xdev": True,
+        },
+        "browse": {
+            "preview": False,
+            "hidden": False,
+        },
+        "view": {
+            "rules": [],
+            "types": {},
+            "timeout": 10,
+        },
+        "open": {
+            "terminal": ["$VISUAL", "$EDITOR", "vi"],
+            "gui": ["handlr open", "xdg-open"],
+        },
     }
 
 
@@ -99,7 +117,30 @@ def merge(base, over):
     return out
 
 
-FREE_TABLES = {("restic", "env"), ("backup", "keep")}     # keys are the user's to choose
+FREE_TABLES = {("restic", "env"), ("backup", "keep"), ("view", "types")}  # the user's keys
+
+RULE_KEYS = {"match": (str, list), "command": (str, list), "builtin": (str,),
+             "output": (str,), "preview": (bool,)}
+BUILTINS = ("image", "pdf", "text", "hex", "info")
+
+
+def check_rules(rules, where):
+    for i, r in enumerate(rules):
+        w = f"{where}: view.rules[{i}]"
+        if not isinstance(r, dict):
+            raise ConfigError(f"{w} must be a table ([[view.rules]])")
+        for k, v in r.items():
+            if k not in RULE_KEYS:
+                raise ConfigError(f"{w}: unknown key {k!r} (expected {', '.join(RULE_KEYS)})")
+            if not isinstance(v, RULE_KEYS[k]) or \
+                    (isinstance(v, list) and not all(isinstance(x, str) for x in v)):
+                raise ConfigError(f"{w}.{k} has the wrong type ({v!r})")
+        if "match" not in r or not ("command" in r or "builtin" in r):
+            raise ConfigError(f"{w} needs match and command (or builtin)")
+        if r.get("builtin", "image") not in BUILTINS:
+            raise ConfigError(f"{w}.builtin must be one of {', '.join(BUILTINS)}")
+        if r.get("output", "text") not in ("text", "image"):
+            raise ConfigError(f"{w}.output must be \"text\" or \"image\"")
 
 
 def check(tables, schema, where):
@@ -123,6 +164,12 @@ def check(tables, schema, where):
                     raise ConfigError(f"{where}: backup.keep.{bad[0]} must be an integer")
             if (name, k) == ("restic", "env"):
                 v.update({x: str(n) for x, n in v.items()})
+            if (name, k) == ("view", "rules"):
+                check_rules(v, where)
+            if (name, k) == ("view", "types"):
+                bad = [x for x, n in v.items() if not isinstance(n, str)]
+                if bad:
+                    raise ConfigError(f"{where}: view.types.{bad[0]} must be a MIME type string")
 
 
 class Settings(dict):
@@ -247,6 +294,61 @@ repository = "/srv/backups/restic"
 
 # Where drive partitions get mounted.  $HDD_MNT overrides.
 #mount_root = "/mnt/hdd"
+
+[index]
+# Where `bitrot index` keeps the storage indexes of live trees (they can be
+# rebuilt, so they're cache).
+#dir = "~/.cache/bitrot/index"
+
+# Names (globs) never indexed, e.g. [".cache", "node_modules"].
+#exclude = []
+
+# Stay on one filesystem (like ncdu -x / find -xdev).
+#xdev = true
+
+[browse]
+# Start `bitrot browse` in preview mode (p toggles), and show dot files (. toggles).
+#preview = false
+#hidden = false
+
+[view]
+# Seconds a view command may take.
+#timeout = 10
+
+# File name extensions mapped to MIME types, for files the system doesn't know.
+#[view.types]
+#".tpl" = "text/plain"
+
+# How `bitrot view` and the browser's previews show a file.  Your rules are
+# tried before the built-in ones (`bitrot view --rules` lists them all); the
+# first rule that matches the file and has an installed command wins.
+#   match    MIME type globs ("text/*") and/or file name globs ("*.md")
+#   command  a shell command, or a list of them: the first whose program is
+#            installed is used.  {path} {name} {width} {height} {page} are
+#            filled in ({width}/{height} in character cells).
+#   builtin  instead of a command: image, pdf, text, hex or info
+#   output   "text" (may carry ANSI colors; the default) or "image" (image
+#            bytes, e.g. PNG, shown with kitty graphics)
+#   preview  false: don't run it for the preview pane (slow converters)
+#[[view.rules]]
+#match = ["*.org"]
+#command = "pandoc -f org -t markdown {path} | glow -s dark -w {width} -"
+#
+#[[view.rules]]
+#match = ["application/vnd.sqlite3", "*.db"]
+#command = "sqlite3 {path} .tables"
+
+
+[open]
+# `bitrot open` (o / O in the browser) uses mailcap: ~/.mailcap, then
+# /etc/mailcap ($MAILCAPS overrides).  Entries marked needsterminal take over
+# the terminal, copiousoutput ones are shown with `bitrot view`, the rest are
+# GUI programs started in the background (when $DISPLAY or $WAYLAND_DISPLAY is
+# set).  `o` prefers terminal entries, `O` (or `bitrot open -g`) GUI ones.
+# When mailcap has nothing, text files go to the first of `terminal` that is
+# set and installed, anything else to the first of `gui`.
+#terminal = ["$VISUAL", "$EDITOR", "vi"]
+#gui = ["handlr open", "xdg-open"]
 
 # Per-host settings, for example:
 #[hosts.{host}.restic]

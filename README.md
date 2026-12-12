@@ -1,16 +1,20 @@
 # bitrot: rescue old drives, back up live ones
 
-`bitrot` is a Python package with one command and two tools. It needs only the standard library; Pillow is
-optional and adds image previews.
+`bitrot` is a Python package with one command. It needs only the standard library; Pillow is optional and adds
+image previews.
 
 * **`bitrot backup`** runs nightly [restic](https://restic.net) backups of a host. It prunes by a retention
   policy, backs up `$HOME` (and any other trees you list), and copies the snapshots to a remote repository.
 * **`bitrot hdd`** works through a stack of old hard drives. It catalogs them, lets you browse the catalog (with
   image previews in kitty), and salvages files into **the same restic repository**. Salvaged files therefore
   deduplicate against your live backups.
+* **`bitrot browse`, `view`, `open`, `index` and `find`** do the same browsing and searching on live
+  filesystems: a file browser with storage sizes and previews, a file-type-aware pager, a mailcap opener, and
+  quickly freshened storage indexes.
 
 Requirements: Python ≥ 3.11, restic, and on Linux `lsblk`, `ncdu`, `zstd` and `sudo` (for `hdd`). Optional:
-ripgrep (fast catalog search), `pass` and `keyctl` (password priming), and Pillow (previews).
+ripgrep (fast search), `pass` and `keyctl` (password priming), Pillow (image previews), and for `view`: bat,
+glow, poppler-utils (PDF), chafa or timg (images without kitty), w3m, jq, pandoc, mediainfo or ffprobe.
 
 ## Install
 
@@ -58,6 +62,104 @@ Defaults follow XDG:
 * restic's cache is `~/.cache/restic`
 
 Unknown keys and wrongly typed values are reported as errors rather than ignored.
+
+## Browsing, viewing and finding files
+
+    bitrot index ~              # index $HOME's storage use (ncdu export + file list)
+    bitrot index                # inside ~: freshen the part of the $HOME index under .
+    bitrot browse               # browse . with sizes from that index; p previews, v views, o opens
+    bitrot find -i '\.pdf$'     # regex over the paths under . (from the index; ^ = ./)
+    bitrot view notes.md        # a pager that knows file types (markdown, source, PDF, images, ...)
+    git log -p | bitrot view    # ...and standard input, so PAGER="bitrot view -F" works
+    bitrot open report.pdf      # the mailcap program for it (-g: prefer a GUI one)
+
+### Indexes
+
+An index is an ncdu export of a tree plus a flat file list, kept in `~/.cache/bitrot/index` (`index.dir`). Run
+`bitrot index` anywhere inside an indexed tree and it updates *that* index, only below the current directory;
+`--new` makes a separate index instead, and a new index absorbs any indexes below it.
+
+Freshening is quick because it only stats directories. A directory whose mtime hasn't changed still has the
+same entries, so only changed directories are listed again. On `/usr` (760k entries, 74k directories) a check
+takes about half a second, against 10 s for a full ncdu scan. The catch is that a file rewritten in place
+doesn't change its directory's mtime, so its new size shows up only after `bitrot index --full` (which takes
+a path, so you can rescan just part of a tree). `bitrot index --check` counts the changed directories without
+saving anything, and `--list` shows every index with its age.
+
+`bitrot find PATTERN [PATH]` searches the index that holds PATH, narrowed to PATH. The regex is matched
+against paths relative to PATH, and paths that no longer exist are dropped (`--stale` keeps them). Without an
+index it walks PATH. Under `/mnt/hdd/LABEL/PART` it searches that drive's catalog.
+
+### The browser
+
+`bitrot browse [PATH]` starts in **metadata** mode, a listing like `ls -l`. When an index holds PATH, it adds
+each directory's total size and a bar, and it freshens everything below PATH when it starts. It also re-reads
+any directory you enter whose mtime changed, so the listing is current even when the index is old. `R`
+rescans the highlighted directory completely and saves the index. Without an index the browser lists the live
+filesystem, and `--scan` measures sizes now (ncdu) without saving.
+
+`p` switches to **preview** mode: a side pane shows the highlighted file the way `bitrot view` would,
+rendered in the background as you move. `v` or `Enter` views a file full screen, where `]` and `[` step
+through the directory's files. `o` opens a file with a terminal program and `O` with a GUI one.
+
+Sorting: `s` size, `t` time (newest first), `n` name, and `r` reverses the order. `.` shows or hides dot
+files, `/` jumps to a name, and `?` lists every key. `space` marks files, and `--print` prints the marked
+paths on exit (a file chooser), while `--picks FILE` with `w` saves them.
+
+### Viewing: rules
+
+`bitrot view --rules` lists how files are shown. The first matching rule with an installed command wins, and
+if that command fails the next one is tried. After the rules come mailcap `copiousoutput` entries, then plain
+text for anything that looks like text, then a hex dump. Built-in defaults:
+
+* markdown: glow, falling back to bat
+* org, source, config and other text: bat (syntax colors), else pygmentize
+* images and PDF pages: kitty graphics (pdftoppm); without kitty, chafa or timg for images and pdftotext for
+  PDFs
+* HTML: w3m, lynx or pandoc
+* JSON: jq
+* archives: tar, unzip, 7z or dpkg-deb listings
+* video: ffmpegthumbnailer
+* video and audio information: mediainfo or ffprobe
+* office documents: pandoc
+* SQLite: the database schema
+
+Your rules go first, in `config.toml`:
+
+```toml
+[[view.rules]]
+match = ["*.org"]                                   # file name globs and/or MIME type globs
+command = "pandoc -f org -t markdown {path} | glow -s dark -w {width} -"
+
+[[view.rules]]
+match = ["image/heic"]
+command = ["heif-convert {path} /dev/stdout"]       # several: the first installed one runs
+output = "image"                                    # its output is an image to draw
+preview = false                                     # too slow for the preview pane
+```
+
+`{path}`, `{name}`, `{width}`, `{height}` (in cells), `{pxwidth}`, `{pxheight}` and `{page}` are filled in.
+`[view.types]` maps extensions the system doesn't know to MIME types.
+
+### Opening: mailcap
+
+`bitrot open` and `o`/`O` use mailcap (`~/.mailcap`, then `/etc/mailcap`, or `$MAILCAPS`), the standard map
+from MIME type to program, which also says how each program runs:
+
+* An entry flagged `needsterminal` runs in the terminal; the browser steps aside meanwhile.
+* A `copiousoutput` entry's output is shown in the pager.
+* Any other entry is a GUI program, started in the background. It is used only when `$DISPLAY` or
+  `$WAYLAND_DISPLAY` is set.
+
+An entry's `test=` command must succeed for the entry to be used. `o` (and `bitrot open`) tries terminal entries
+first and `O` (`bitrot open -g`) tries GUI entries first. If mailcap has nothing, text goes to
+`$VISUAL`/`$EDITOR` and anything else to `handlr open` or `xdg-open` (`open.terminal` and `open.gui`).
+`bitrot open -n FILE` lists the candidates in order. Debian's `/etc/mailcap` maps text to `less`, so put your
+own choice in `~/.mailcap`:
+
+    text/*; emacs -nw %s; needsterminal
+    application/pdf; zathura %s; test=test -n "$DISPLAY"
+    application/pdf; pdftotext -layout %s -; copiousoutput
 
 ## bitrot backup
 
@@ -112,7 +214,7 @@ the paths you choose into the restic repository as one snapshot. The snapshot's 
     bitrot hdd restic snapshots --tag hdd                 # every save (host = drive label)
     bitrot hdd restic find --tag hdd '*.tex'              # search inside saved snapshots
     bitrot hdd restic mount ~/salvage                     # everything as files: ~/salvage/hosts/D007/...
-    bitrot hdd view ~/salvage/hosts/D007/latest           # ...and browse it with image previews
+    bitrot browse --scan ~/salvage/hosts/D007/latest      # ...and browse it with sizes and previews
     bitrot hdd restic restore 1a2b3c4d --target ~/restored --include /home/bob/photos
 
 `bitrot hdd restic ...` is plain restic, run as you, with the shared repository and password preset. Restores
@@ -120,18 +222,15 @@ keep modification times.
 
 ### Browsing and image previews
 
-`bitrot hdd browse` is an ncdu-style browser over the saved index. It shows sizes and a bar, and sorts by
-size, name or mtime (`s` `n` `M`).
+`bitrot hdd browse D007 p2` (or `bitrot browse /mnt/hdd/D007/p2`, or `bitrot hdd browse .` from inside the
+mount) opens the browser described above on the saved index, with sizes and bars. The drive need not be
+attached: previews, `v` and `o` need the partition mounted (`bitrot hdd mount D007`), but the tree and sizes
+don't. `S` runs `sudo -v` for files only root can read. `space` marks files or directories, and `w` writes the
+marks to `catalog/LABEL/PART.picks` for `save --picks`; `--ncdu` gives you plain ncdu instead.
 
-Image previews work in kitty, ghostty and WezTerm, but not inside tmux or screen:
-
-* A pane previews the PNG/JPG under the cursor.
-* `Enter` or `v` shows the directory's images full screen; `←`/`→` flips through them, decoding the next one in
-  the background.
-* Previews need the drive mounted (`bitrot hdd mount D007`). `S` runs `sudo -v` for files only root can read.
-
-Other keys: `space` marks files or directories, and `w` writes the marks to `catalog/LABEL/PART.picks` for
-`save --picks`. `?` lists all keys, and `--ncdu` gives you plain ncdu instead.
+Image previews use the kitty graphics protocol: kitty, ghostty and WezTerm, but not inside tmux or screen. In
+the full-screen view, `←`/`→` flip through the directory's images, decoding the next one in the background,
+and `m` marks.
 
 ### Searching the catalog
 
@@ -177,7 +276,11 @@ parse (look-around, backreferences) it falls back to a slower Python scan; `HDD_
     src/bitrot/backup.py             bitrot backup (and the shared restic/password handling)
     src/bitrot/keyring_password.py   the default restic password command
     src/bitrot/hdd.py                bitrot hdd
-    src/bitrot/hddview.py            the browser and kitty image previews
+    src/bitrot/tree.py               file trees: ncdu export read/write, scanning, quick freshening
+    src/bitrot/index.py              bitrot index and bitrot find (live indexes and hdd catalogs)
+    src/bitrot/viewer.py             bitrot view: type rules, renderers, ANSI to curses, kitty, the pager
+    src/bitrot/opener.py             bitrot open: mailcap
+    src/bitrot/browser.py            bitrot browse: the curses browser
     scripts/backup                   wrapper for timers that run a `backup` script
     tests/legacy/backup.sh           the bash script `bitrot backup` was ported from; the parity tests
                                      check that both produce the same events
