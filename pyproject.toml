@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bitrot"
+version = "0.1.0"
+description = "Rescue data from old drives (hdd) and back up live filesystems (backup) with restic"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+# image previews in `bitrot hdd browse`; Debian's python3-pil works too
+images = ["Pillow"]
+
+[project.scripts]
+bitrot = "bitrot.cli:run"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-p no:xvfb -p no:cacheprovider"

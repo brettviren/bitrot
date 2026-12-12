@@ -1,0 +1,14 @@
+#!/bin/sh
+# A stand-in for an old `backup` script, so timers and cron jobs that run it
+# keep working: symlink it into place, e.g.
+#
+#     ln -s ~/src/bitrot/scripts/backup ~/bin/backup
+#
+# It runs bitrot straight from the source tree it lives in (stdlib only, no
+# install needed), else an installed `bitrot`.  BITROT_SRC names another tree.
+here=$(dirname "$(readlink -f "$0")")
+src="${BITROT_SRC:-$here/../src}"
+if [ -f "$src/bitrot/backup.py" ]; then
+    PYTHONPATH="$src${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m bitrot backup "$@"
+fi
+exec bitrot backup "$@"

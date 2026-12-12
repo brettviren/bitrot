@@ -1,0 +1,7 @@
+bv-config
+__pycache__/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.claude/
