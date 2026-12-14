@@ -28,6 +28,7 @@ environment, which wins):
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -64,7 +65,7 @@ AUTOMOUNT_ROOTS = ("/media/", "/run/media/")
 UNMOUNTABLE = {None, "", "swap", "LVM2_member", "linux_raid_member",
                "crypto_LUKS", "zfs_member", "bcache"}
 LSBLK_COLS = ("NAME,PATH,TYPE,FSTYPE,UUID,LABEL,PARTN,SIZE,"
-              "MODEL,SERIAL,WWN,TRAN,MOUNTPOINTS")
+              "MODEL,SERIAL,WWN,TRAN,PTTYPE,PTUUID,MOUNTPOINTS")
 
 DEFAULT_EXCLUDES = """\
 # restic exclude patterns applied to every `bitrot hdd save` (see `restic help backup`).
@@ -207,8 +208,37 @@ def save_db(db):
     tmp.replace(DB)
 
 
+def usable_id(s):
+    """S if it looks like a real serial number or WWN, else None.  USB-to-IDE/SATA
+    adapters often report a placeholder such as 0000000000000000W for every drive."""
+    s = (s or "").strip()
+    core = re.sub(r"^0x", "", s, flags=re.IGNORECASE)
+    if len(re.sub(r"[\s0_-]", "", core)) < 4 or len(set(core)) <= 2:
+        return None
+    return s
+
+
+def fingerprint(d):
+    """Hash of model, size, partition table and each partition's number, size and
+    filesystem UUID: identifies a drive that has no usable serial number or WWN."""
+    parts = sorted((c.get("partn") or 0, c.get("size"), c.get("fstype") or "", c.get("uuid") or "")
+                   for c in d.get("children") or [] if c.get("type") == "part")
+    blob = json.dumps([(d.get("model") or "").strip(), d.get("size"),
+                       d.get("pttype"), d.get("ptuuid"), parts])
+    return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+
 def disk_key(d):
     """Stable identity of a physical drive."""
+    if s := usable_id(d.get("serial")):
+        return f"serial:{s}"
+    if w := usable_id(d.get("wwn")):
+        return f"wwn:{w}"
+    return f"fp:{fingerprint(d)}"
+
+
+def legacy_key(d):
+    """disk_key() as it was before placeholder serials were recognized."""
     if d.get("serial"):
         return f"serial:{d['serial'].strip()}"
     if d.get("wwn"):
@@ -216,9 +246,36 @@ def disk_key(d):
     return f"model:{(d.get('model') or '?').strip()}:{d.get('size')}"
 
 
-def label_for_key(db, key):
+def same_drive(rec, d, model=False):
+    if rec.get("size") not in (None, d.get("size")):
+        return False
+    return not model or rec.get("model", "") == (d.get("model") or "").strip()
+
+
+def label_for(db, d):
+    """Catalog label of the attached drive D (an lsblk disk node), or None."""
+    key = disk_key(d)
     for label, rec in db["disks"].items():
-        if rec.get("key") == key:
+        if rec.get("key") == key and same_drive(rec, d):
+            return label
+    old = legacy_key(d)
+    if old == key:
+        return None
+    # Registered under a placeholder serial or the old model:size key: accept it if
+    # the model and size agree and every filesystem UUID recorded at index time
+    # for a partition still on the drive matches, then move the record to KEY.
+    uuids = {pid: n["uuid"] for pid, n in volumes(d) if n.get("uuid")}
+    for label, rec in db["disks"].items():
+        if rec.get("key") != old or not same_drive(rec, d, model=True):
+            continue
+        stored = {pid: p["uuid"] for pid, p in rec.get("parts", {}).items() if p.get("uuid")}
+        common = uuids.keys() & stored.keys()
+        if common and all(uuids[pid] == stored[pid] for pid in common):
+            rec["key"] = key
+            try:
+                save_db(db)
+            except OSError:
+                pass
             return label
     return None
 
@@ -279,14 +336,13 @@ def resolve(arg, db=None, need_attached=True):
         real = os.path.realpath(arg)
         for d in devs:
             if real in (d["path"], *(c["path"] for c in descendants(d))):
-                return label_for_key(db, disk_key(d)), d
+                return label_for(db, d), d
         die(f"{arg}: no such disk")
     label = arg.upper() if re.fullmatch(r"[dD]\d+", arg) else arg
     if label not in db["disks"]:
         die(f"unknown drive label {arg!r}; see `hdd status`")
-    key = db["disks"][label]["key"]
     for d in devs:
-        if disk_key(d) == key:
+        if d["type"] == "disk" and label_for(db, d) == label:
             return label, d
     if need_attached:
         die(f"{label} is not attached right now")
@@ -371,7 +427,7 @@ def cmd_list(a):
     for d in lsblk():
         if d["type"] != "disk" or d["name"].startswith(("loop", "zram", "sr")):
             continue
-        label = label_for_key(db, disk_key(d)) or "-"
+        label = label_for(db, d) or "-"
         sysm = system_mounts(d)
         tag = "SYSTEM" if sysm else ""
         say(f"{d['path']:10} {label:6} {human(d['size']):>7} {d.get('tran') or '':5} "
@@ -384,13 +440,19 @@ def cmd_list(a):
 
 
 def register(db, disk, label=None, note=None):
-    key = disk_key(disk)
-    existing = label_for_key(db, key)
+    existing = label_for(db, disk)
     if existing:
         return existing, False
     label = label or next_label(db)
     if label in db["disks"]:
         die(f"label {label} already used")
+    key = disk_key(disk)
+    if key.startswith("fp:"):
+        say(f"  serial {disk.get('serial') or '(none)'!r} is not usable (a USB adapter "
+            "placeholder?); identifying this drive by model, size and partition layout")
+    elif clash := [l for l, r in db["disks"].items() if r.get("key") == key]:
+        say(f"  {key} is also {', '.join(clash)}, a drive of another size; "
+            "treating this as a different drive")
     db["disks"][label] = {
         "key": key, "model": (disk.get("model") or "").strip(),
         "serial": disk.get("serial"), "wwn": disk.get("wwn"),
@@ -537,7 +599,7 @@ def index_mounted(a):
     sudo_validate()
     nodes = {}
     for disk in lsblk():
-        label = label_for_key(db, disk_key(disk))
+        label = label_for(db, disk)
         if label:
             nodes.update({(label, pid): node for pid, node in volumes(disk)})
     for label, pid in todo:
@@ -803,7 +865,7 @@ def mounted_roots(db):
             if os.path.ismount(mp) or is_dir_volume(db, label, pid):
                 roots[(label, pid)] = Path(mp)
     for disk in lsblk():      # e.g. automounted under /media
-        label = label_for_key(db, disk_key(disk))
+        label = label_for(db, disk)
         if label:
             for pid, node in volumes(disk):
                 if (label, pid) not in roots and mounts_of(node):
@@ -1008,12 +1070,11 @@ def cmd_eject(a):
         say(f"no drives are mounted under {MNT_ROOT}; nothing to eject")
         return
     db = load_db()
-    attached = {disk_key(d): d for d in lsblk()}
+    attached = {lab: d for d in lsblk() if d["type"] == "disk" and (lab := label_for(db, d))}
     sudo_validate()
     failed = []
     for label in labels:
-        rec = db["disks"].get(label)
-        disk = attached.get(rec["key"]) if rec else None
+        disk = attached.get(label)
         say(f"{label}:")
         try:
             eject(label, disk)

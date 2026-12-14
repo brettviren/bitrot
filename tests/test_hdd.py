@@ -277,3 +277,53 @@ def test_browse_mounted_drives(tmp_path, monkeypatch, capsys):
     roots.clear()
     hdd.cmd_browse(a)
     assert "no drive volumes are mounted" in capsys.readouterr().out
+
+
+def _disk(serial="0000000000000000W", model="ST340015A", size=40020664320, parts=()):
+    return {"name": "sde", "path": "/dev/sde", "type": "disk", "serial": serial, "wwn": None,
+            "model": model, "size": size, "pttype": "dos", "ptuuid": "0001a2b3",
+            "children": [{"name": f"sde{n}", "path": f"/dev/sde{n}", "type": "part", "partn": n,
+                          "size": sz, "fstype": "ext3", "uuid": uuid} for n, sz, uuid in parts]}
+
+
+@pytest.mark.parametrize("s, ok", [
+    ("0000000000000000W", False), ("", False), (None, False), ("FFFFFFFF", False),
+    ("0x0000000000000000", False), ("5VJDPCVZ", True), ("JG40006PGKWUEC", True),
+    ("0x5000cca22bc4d1e2", True),
+])
+def test_usable_id(s, ok):
+    assert (hdd.usable_id(s) is not None) == ok
+
+
+def test_placeholder_serial_drives_get_their_own_labels(tmp_path, monkeypatch):
+    monkeypatch.setattr(hdd, "DB", tmp_path / "disks.json")
+    db = {"disks": {}}
+    a = _disk(parts=[(1, 100, "u-a1"), (5, 200, "u-a5")])
+    b = _disk(model="IC25N040ATCS05-0", parts=[(1, 100, "u-b1")])
+    assert hdd.disk_key(a).startswith("fp:") and hdd.disk_key(a) != hdd.disk_key(b)
+    assert hdd.register(db, a) == ("D001", True)
+    assert hdd.register(db, b) == ("D002", True)
+    assert hdd.label_for(db, a) == "D001" and hdd.label_for(db, b) == "D002"
+
+
+def test_serial_match_of_another_size_is_another_drive(tmp_path, monkeypatch):
+    monkeypatch.setattr(hdd, "DB", tmp_path / "disks.json")
+    db = {"disks": {}}
+    hdd.register(db, _disk(serial="123456789ABC", size=1000))
+    assert hdd.register(db, _disk(serial="123456789ABC", size=2000)) == ("D002", True)
+
+
+def test_legacy_placeholder_key_migrates_on_uuid_match(tmp_path, monkeypatch):
+    monkeypatch.setattr(hdd, "DB", tmp_path / "disks.json")
+    old = _disk(parts=[(1, 100, "u-a1"), (5, 200, "u-a5")])
+    rec = {"key": "serial:0000000000000000W", "model": "ST340015A", "size": 40020664320,
+           "parts": {"p1": {"uuid": "u-a1"}, "p5": {"uuid": "u-a5"}}}
+    db = {"disks": {"D008": dict(rec)}}
+    other = _disk(model="IC25N040ATCS05-0", parts=[(1, 100, "u-b1")])
+    same_model = _disk(parts=[(1, 100, "u-c1")])
+    assert hdd.label_for(db, other) is None
+    assert hdd.label_for(db, same_model) is None
+    assert hdd.label_for(db, old) == "D008"
+    assert db["disks"]["D008"]["key"] == hdd.disk_key(old)
+    assert json.loads((tmp_path / "disks.json").read_text())["disks"]["D008"]["key"] == \
+        hdd.disk_key(old)
