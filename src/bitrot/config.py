@@ -372,14 +372,18 @@ def toml_value(v):
     raise TypeError(v)
 
 
-def main(argv=None):
+def parser():
     import argparse
     ap = argparse.ArgumentParser(prog="bitrot config", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--example", action="store_true",
                     help="print a commented example config file")
     ap.add_argument("--host", help="show the settings another host would get")
-    a = ap.parse_args(argv)
+    return ap
+
+
+def main(argv=None):
+    a = parser().parse_args(argv)
     if a.example:
         print(EXAMPLE.replace("{host}", hostname()), end="")
         return 0

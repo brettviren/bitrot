@@ -1,6 +1,9 @@
 """`bitrot` command line: dispatch to a tool's own argument parser."""
 
+import os
 import sys
+
+COMPLETE_VAR = "_BITROT_COMPLETE"       # set by the shell code of `bitrot completions` on a TAB
 
 TOOLS = {
     "browse": ("bitrot.browser:main", "browse a directory tree (sizes from its index), preview files"),
@@ -12,6 +15,7 @@ TOOLS = {
     "hdd": ("bitrot.hdd:main", "catalog old hard drives and salvage files from them"),
     "config": ("bitrot.config:main",
                "show this host's settings (--example: a commented config file)"),
+    "completions": ("bitrot.cli:main_completions", "generate shell completion code (needs click)"),
 }
 
 
@@ -19,7 +23,7 @@ def usage(out=sys.stdout):
     from . import __version__
     print(f"usage: bitrot {{{','.join(TOOLS)}}} [ARGS...]   (bitrot {__version__})\n", file=out)
     for name, (_, desc) in TOOLS.items():
-        print(f"  {name:8} {desc}", file=out)
+        print(f"  {name:11} {desc}", file=out)
     print("\nRun `bitrot TOOL -h` for a tool's own help.", file=out)
 
 
@@ -41,5 +45,30 @@ def main(argv=None):
     return getattr(importlib.import_module(modname), func)(argv[1:])
 
 
+def main_completions(argv):
+    try:
+        from .completers import tree
+    except ModuleNotFoundError as e:
+        if e.name != "click":
+            raise
+        print("bitrot completions: needs click (pip install 'bitrot[completions]')",
+              file=sys.stderr)
+        return 1
+    return tree().main(["completions", *argv], prog_name="bitrot")
+
+
+def complete(instruction):
+    """Answer a TAB.  Whatever goes wrong (no click, say) must not garble the command line."""
+    os.dup2(os.open(os.devnull, os.O_WRONLY), 2)
+    try:
+        from click.shell_completion import shell_complete
+        from .completers import tree
+        return shell_complete(tree(), {}, "bitrot", COMPLETE_VAR, instruction)
+    except Exception:
+        return 1
+
+
 def run():
+    if os.environ.get(COMPLETE_VAR):
+        sys.exit(complete(os.environ[COMPLETE_VAR]))
     sys.exit(main() or 0)

@@ -1,7 +1,7 @@
 # bitrot: rescue old drives, back up live ones
 
-`bitrot` is a Python package with one command. It needs only the standard library; Pillow is optional and adds
-image previews.
+`bitrot` is a Python package with one command. It needs only the standard library. Two
+packages are optional: Pillow adds image previews, and click is used for shell completion and nothing else.
 
 * **`bitrot backup`** runs nightly [restic](https://restic.net) backups of a host. It prunes by a retention
   policy, backs up `$HOME` (and any other trees you list), and copies the snapshots to a remote repository.
@@ -13,16 +13,27 @@ image previews.
   quickly freshened storage indexes.
 
 Requirements: Python ≥ 3.11, restic, and on Linux `lsblk`, `ncdu`, `zstd` and `sudo` (for `hdd`). Optional:
-ripgrep (fast search), `pass` and `keyctl` (password priming), Pillow (image previews), and for `view`: bat,
+ripgrep (fast search), `pass` and `keyctl` (password priming), Pillow (image previews), click (shell completion), and for `view`: bat,
 glow, poppler-utils (PDF), chafa or timg (images without kitty), w3m, jq, pandoc, mediainfo or ffprobe.
 
 ## Install
 
-    uv tool install -e . --with Pillow       # or: pip install --user -e '.[images]'
+    uv tool install -e '.[images,completions]'     # or: pip install --user -e '.[images,completions]'
     # or, without installing anything:  PYTHONPATH=src python3 -m bitrot ...
 
 `scripts/backup` is a small wrapper that runs `bitrot backup` from the source tree it lives in. Symlink it to
-wherever an existing timer or cron job expects a `backup` script.
+wherever an existing timer or cron job expects a `backup` script. It uses the system's `python3` and needs neither
+Pillow nor click.
+
+### Shell completion
+
+    bitrot completions -i          # for the current shell (bash or fish), where it looks for completions
+    bitrot completions -s zsh      # or print the code; see bitrot completions -h
+
+This needs the `completions` extra (click); every other command works without it. Besides commands, options and
+fixed choices, these complete: drive labels and partitions from the catalog, attached drives (`/dev/sdX`), paths to
+`hdd save` (from the partition's browse catalog, else its mount) and tags of earlier saves, hosts in the config file,
+index roots (`index --rm`), MIME types, and restic's commands after `bitrot hdd restic`.
 
 ## Configuration
 
@@ -287,6 +298,8 @@ parse (look-around, backreferences) it falls back to a slower Python scan; `HDD_
     pytest          # ~2 min; needs restic, plus bash and jq for the legacy parity tests
 
     src/bitrot/cli.py                `bitrot TOOL ...` dispatch
+    src/bitrot/completers.py         shell completion: Click commands made from the argparse parsers
+    src/bitrot/completions.py        bitrot completions (the same file in several packages)
     src/bitrot/config.py             config.toml loading, per-host merging, `bitrot config`
     src/bitrot/backup.py             bitrot backup (and the shared restic/password handling)
     src/bitrot/keyring_password.py   the default restic password command

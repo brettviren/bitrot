@@ -301,7 +301,7 @@ def open_path(path, prefer="terminal", suspend=None, page=None, cfg=None):
     return run_action(acts[0], path, suspend=suspend, page=page)
 
 
-def main(argv=None):
+def parser():
     ap = argparse.ArgumentParser(prog="bitrot open", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("paths", nargs="+")
@@ -312,7 +312,11 @@ def main(argv=None):
     ap.add_argument("-T", "--type", help="treat the files as this MIME type")
     ap.add_argument("-n", "--dry-run", action="store_true",
                     help="list what would run, best first, without running it")
-    a = ap.parse_args(argv)
+    return ap
+
+
+def main(argv=None):
+    a = parser().parse_args(argv)
     from .viewer import mimetype
     try:
         cfg = bconfig.load()

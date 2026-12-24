@@ -1134,7 +1134,7 @@ def cmd_restic(a):
 
 # ---------------------------------------------------------------- main
 
-def main(argv=None):
+def parser():
     ap = argparse.ArgumentParser(prog="bitrot hdd", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1251,8 +1251,11 @@ def main(argv=None):
                        "restore, find...)")
     p.add_argument("args", nargs=argparse.REMAINDER)
     p.set_defaults(fn=cmd_restic)
+    return ap
 
-    a = ap.parse_args(argv)
+
+def main(argv=None):
+    a = parser().parse_args(argv)
     if CONFIG_ERROR:
         die(str(CONFIG_ERROR))
     try:

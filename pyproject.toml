@@ -14,6 +14,8 @@ dependencies = []
 [project.optional-dependencies]
 # image previews in `bitrot hdd browse`; Debian's python3-pil works too
 images = ["Pillow"]
+# only for `bitrot completions` and what it sets up; nothing else imports click
+completions = ["click>=8.1"]
 
 [project.scripts]
 bitrot = "bitrot.cli:run"

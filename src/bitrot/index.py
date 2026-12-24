@@ -468,7 +468,7 @@ def cmd_find(a):
 
 # ---------------------------------------------------------------- main
 
-def main_index(argv=None):
+def parser_index():
     ap = argparse.ArgumentParser(prog="bitrot index", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("path", nargs="?", default=".")
@@ -481,14 +481,18 @@ def main_index(argv=None):
     ap.add_argument("-l", "--list", action="store_true", help="list the indexes")
     ap.add_argument("--rm", action="store_true", help="remove the index rooted at PATH")
     ap.add_argument("-q", "--quiet", action="store_true")
-    a = ap.parse_args(argv)
+    return ap
+
+
+def main_index(argv=None):
+    a = parser_index().parse_args(argv)
     try:
         cmd_index(a)
     except KeyboardInterrupt:
         die("interrupted")
 
 
-def main_find(argv=None):
+def parser_find():
     ap = argparse.ArgumentParser(
         prog="bitrot find", formatter_class=argparse.RawDescriptionHelpFormatter,
         description="Regex search over the paths under PATH (default .), using the index "
@@ -504,5 +508,9 @@ def main_find(argv=None):
     ap.add_argument("--stale", action="store_true",
                     help="also print indexed paths that no longer exist")
     ap.add_argument("--no-index", action="store_true", help="walk PATH even if indexed")
-    a = ap.parse_args(argv)
+    return ap
+
+
+def main_find(argv=None):
+    a = parser_find().parse_args(argv)
     cmd_find(a)

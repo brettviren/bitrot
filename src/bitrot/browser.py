@@ -592,7 +592,7 @@ def find_dir(root, relpath):
     return T.deepest(root, relpath)[0]
 
 
-def main(argv=None):
+def parser():
     ap = argparse.ArgumentParser(prog="bitrot browse", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("path", nargs="?", default=".")
@@ -607,7 +607,11 @@ def main(argv=None):
     ap.add_argument("--picks", help="file to load/save marked paths (w writes it)")
     ap.add_argument("--print", action="store_true",
                     help="print the marked paths when quitting (a file chooser)")
-    a = ap.parse_args(argv)
+    return ap
+
+
+def main(argv=None):
+    a = parser().parse_args(argv)
     from . import index as I
     try:
         cfg = bconfig.load()

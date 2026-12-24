@@ -1191,11 +1191,7 @@ def cmd_password(a, cfg):
     return 0
 
 
-def main(argv=None):
-    try:
-        sys.stdout.reconfigure(line_buffering=True)
-    except (AttributeError, ValueError):
-        pass
+def parser():
     quiet = argparse.ArgumentParser(add_help=False)
     quiet.add_argument("-q", "--quiet", action="store_true", default=argparse.SUPPRESS,
                        help="suppress run/push/full output unless something fails (for cron)")
@@ -1228,7 +1224,15 @@ def main(argv=None):
     p = add("password", cmd_password, "print the restic password cached by `prime` (the default "
             "restic password command)")
     p.add_argument("which", nargs="?", choices=["local", "remote"], default="local")
+    return ap
 
+
+def main(argv=None):
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except (AttributeError, ValueError):
+        pass
+    ap = parser()
     a = ap.parse_args(argv)
     if not getattr(a, "fn", None):
         ap.print_help(sys.stderr)

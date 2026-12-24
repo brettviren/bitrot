@@ -1138,7 +1138,7 @@ class suspend:
         return False
 
 
-def main(argv=None):
+def parser():
     ap = argparse.ArgumentParser(prog="bitrot view", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("paths", nargs="*", help="files (default: standard input, or .)")
@@ -1149,7 +1149,11 @@ def main(argv=None):
     ap.add_argument("--no-images", action="store_true")
     ap.add_argument("--rules", action="store_true", help="list the view rules and exit")
     ap.add_argument("--plan", metavar="FILE", help="show how FILE would be viewed and exit")
-    a = ap.parse_args(argv)
+    return ap
+
+
+def main(argv=None):
+    a = parser().parse_args(argv)
     try:
         cfg = bconfig.load()
     except bconfig.ConfigError as e:
