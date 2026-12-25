@@ -7,3 +7,4 @@ dist/
 .claude/
 uv.lock
 .python-version
+.kata.local.toml
